@@ -657,6 +657,8 @@ std::uint64_t SehRead64(std::uintptr_t at) {
 // and the first address eligible for a separate reservation, if the layout is known.
 const char* SehTaskTail(std::uintptr_t program, std::uintptr_t code, std::uintptr_t* arena, std::size_t* size,
                         std::uintptr_t* nearStart) {
+    // Set only once the header and import fields are read: a later fault (in the zero scan) keeps it.
+    *nearStart = 0;
     __try {
         const auto imports = *reinterpret_cast<const std::uintptr_t*>(program + gta6::script::program::kImports);
         const auto importCount = *reinterpret_cast<const std::uint32_t*>(program + gta6::script::program::kImportCount);
@@ -680,7 +682,6 @@ const char* SehTaskTail(std::uintptr_t program, std::uintptr_t code, std::uintpt
         *size = end - start;
         return nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        *nearStart = 0;
         return "read fault";
     }
 }
