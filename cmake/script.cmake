@@ -90,20 +90,33 @@ if(SHVI_BUILD_DOTNET AND SHVI_DOTNET_EXE AND WIN32)
   shvi_add_mod(shvi_dotnet SOURCES runtimes/dotnet/host/dotnet_plugin.cpp LIBS shvi_script advapi32 NO_INSTALL SIM_ARGS --frames 2)
   add_dependencies(shvi_dotnet shvi_dotnet_managed)
 
-  # tests: the rage.tools C# example as a class library the runtime loads
+  # Keep the load probe outside the example's scripts folder.
+  set(SHVI_NET_TEST_DIR ${CMAKE_SOURCE_DIR}/tests/scripts/dotnet)
   set(SHVI_NET_TEST_OUT ${CMAKE_BINARY_DIR}/test-scripts/dotnet)
+  set(SHVI_PROBE_OUT ${CMAKE_BINARY_DIR}/test-scripts/load-probe)
   add_custom_command(
-    OUTPUT ${SHVI_NET_TEST_OUT}/RageExample.dll
-    COMMAND ${SHVI_DOTNET_EXE} build ${CMAKE_SOURCE_DIR}/tests/scripts/dotnet/RageExample/RageExample.csproj -c Release -o ${SHVI_NET_TEST_OUT} -nologo -v q
-    DEPENDS ${SHVI_NET_OUT}/ScriptHookVI.Net.dll ${CMAKE_SOURCE_DIR}/tests/scripts/dotnet/RageExample/RageExample.cs
-    COMMENT "Building the .NET test script"
+    OUTPUT ${SHVI_NET_TEST_OUT}/RageExample.dll ${SHVI_PROBE_OUT}/LoadProbe.dll
+    COMMAND ${SHVI_DOTNET_EXE} build ${SHVI_NET_TEST_DIR}/RageExample/RageExample.csproj -c Release -o ${SHVI_NET_TEST_OUT} -nologo -v q
+    COMMAND ${SHVI_DOTNET_EXE} build ${SHVI_NET_TEST_DIR}/LoadProbe/LoadProbe.csproj -c Release -o ${SHVI_PROBE_OUT} -nologo -v q
+    DEPENDS ${SHVI_NET_OUT}/ScriptHookVI.Net.dll
+            ${SHVI_NET_TEST_DIR}/RageExample/RageExample.csproj ${SHVI_NET_TEST_DIR}/RageExample/RageExample.cs
+            ${SHVI_NET_TEST_DIR}/LoadProbe/LoadProbe.csproj ${SHVI_NET_TEST_DIR}/LoadProbe/LoadProbe.cs
+    COMMENT "Building the .NET test scripts"
     VERBATIM)
-  add_custom_target(shvi_dotnet_test_script ALL DEPENDS ${SHVI_NET_TEST_OUT}/RageExample.dll)
-  # One build of ScriptHookVI.Net at a time: the test script references the project, and the Visual Studio generator would
-  # otherwise run both `dotnet build`s in parallel over the same obj folder (MSB3713, file in use).
+  add_custom_target(shvi_dotnet_test_script ALL DEPENDS ${SHVI_NET_TEST_OUT}/RageExample.dll ${SHVI_PROBE_OUT}/LoadProbe.dll)
+  # The test projects reference ScriptHookVI.Net. Serialize their builds to avoid sharing its obj folder (MSB3713).
   add_dependencies(shvi_dotnet_test_script shvi_dotnet_managed)
   add_test(NAME script_dotnet_rage_example COMMAND shvi_sim $<TARGET_FILE:shvi_dotnet> --frames 300 --bind-all --expect "check passed: dotnet")
   set_tests_properties(script_dotnet_rage_example PROPERTIES ENVIRONMENT "SHVI_SCRIPTS=${SHVI_NET_TEST_OUT};SHVI_DOTNET=${SHVI_NET_OUT}")
+
+  add_executable(shvi_dotnet_load_test tests/dotnet_load_test.cpp)
+  _shvi_target_defaults(shvi_dotnet_load_test)
+  target_link_libraries(shvi_dotnet_load_test PRIVATE shvi_engine)
+  add_dependencies(shvi_dotnet_load_test shvi_dotnet shvi_dotnet_test_script)
+  foreach(mode reload disabled)
+    add_test(NAME script_dotnet_load_${mode} COMMAND shvi_dotnet_load_test $<TARGET_FILE:shvi_dotnet> ${SHVI_PROBE_OUT}/LoadProbe.dll ${mode})
+    set_tests_properties(script_dotnet_load_${mode} PROPERTIES ENVIRONMENT "SHVI_DOTNET=${SHVI_NET_OUT}")
+  endforeach()
 elseif(SHVI_BUILD_DOTNET)
   message(STATUS "ScriptHook VI: .NET runtime not built (needs Windows and the .NET SDK: dotnet not found or not Windows)")
 endif()

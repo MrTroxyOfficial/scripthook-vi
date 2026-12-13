@@ -32,6 +32,7 @@ internal static unsafe class Host
         public ScriptContext? Context;
         public DateTime Stamp;
         public List<ScriptThread> Threads = new();
+        public bool RetryRead;
         public bool Stopping;
     }
 
@@ -100,13 +101,13 @@ internal static unsafe class Host
         {
             present.Add(path);
             DateTime stamp = File.GetLastWriteTimeUtc(path);
-            if (Files.TryGetValue(path, out var lf))
+            if (Files.TryGetValue(path, out var lf) && !lf.RetryRead)
             {
                 if (lf.Stopping) { if (lf.Threads.TrueForAll(t => t.IsFinished)) Release(path, lf, restart: true); continue; }
                 if (_reload && stamp != lf.Stamp) { Stop(lf); Log($"{Path.GetFileName(path)} changed: restarting"); }
                 continue;
             }
-            Start(path, stamp);
+            Start(path, stamp, lf);
         }
         foreach (string path in new List<string>(Files.Keys))
         {
@@ -133,15 +134,18 @@ internal static unsafe class Host
         if (restart && File.Exists(path)) Start(path, File.GetLastWriteTimeUtc(path));
     }
 
-    private static void Start(string path, DateTime stamp)
+    private static void Start(string path, DateTime stamp, LoadedFile? pending = null)
     {
         string file = Path.GetFileName(path);
-        var lf = new LoadedFile { Stamp = stamp };
-        Files[path] = lf;
+        var lf = pending ?? new LoadedFile();
+        if (pending is null) Files.Add(path, lf);
+        lf.Stamp = stamp;
+        lf.RetryRead = false;
         try
         {
+            byte[] image = File.ReadAllBytes(path);
             lf.Context = new ScriptContext(path);
-            Assembly asm = lf.Context.LoadFromStream(new MemoryStream(File.ReadAllBytes(path)));
+            Assembly asm = lf.Context.LoadFromStream(new MemoryStream(image));
             Type[] types;
             try { types = asm.GetTypes(); }
             catch (ReflectionTypeLoadException e) { types = Array.FindAll(e.Types, t => t is not null)!; Log($"{file}: some types did not load: {e.LoaderExceptions.Length} error(s)"); }
@@ -160,6 +164,12 @@ internal static unsafe class Host
                 found++;
             }
             if (found == 0) Log($"{file}: no public Script class with a default constructor");
+        }
+        // Only retry sharing and lock violations on the entry DLL, before any script can start.
+        catch (IOException e) when (lf.Context is null && (e.HResult & 0xffff) is 32 or 33)
+        {
+            lf.RetryRead = true;
+            if (pending is null) Log($"{file}: file is locked, will retry on the next scan");
         }
         catch (Exception e)
         {
