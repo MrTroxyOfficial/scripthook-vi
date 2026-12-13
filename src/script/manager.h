@@ -8,12 +8,14 @@
 #pragma once
 #include "env.h"
 
+#include <array>
 #include <atomic>
-#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -46,12 +48,27 @@ public:
     std::vector<std::filesystem::path> Discover() const;
 
 private:
+    struct FileId {
+        std::uint64_t volume;
+        std::array<std::uint64_t, 2> index;
+        bool operator==(const FileId&) const = default;
+    };
+    struct FileStamp {
+        std::uint64_t modified;
+        std::uint64_t size;
+        std::optional<FileId> id;
+
+        bool ChangedSince(const FileStamp& previous) const {
+            return modified != previous.modified || size != previous.size || (id && previous.id && id != previous.id);
+        }
+    };
     struct Instance {
-        std::filesystem::file_time_type stamp{};
+        FileStamp stamp{};
         std::atomic<bool> stop{false}, done{false};
         Manager* owner = nullptr;
     };
     using Instances = std::map<std::filesystem::path, Instance>;
+    static std::optional<FileStamp> ReadStamp(const std::filesystem::path& path);
     static void SupervisorMain(void* self);
     static void InstanceMain(void* inst);
     void Supervise();

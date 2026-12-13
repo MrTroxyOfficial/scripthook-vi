@@ -520,6 +520,25 @@ static void TestManager(bool reload) {
         CHECK(runs[script] == expected && runs[main] == 1 && runs[added] == 1);
     }
 
+    // An in-place write can preserve the timestamp while changing the size.
+    Touch(script, "-- longer");
+    fs::last_write_time(script, original);
+    scan(2);
+    if (reload) ++expected;
+    CHECK(runs[script] == expected);
+
+    // Create the replacement first so both files have distinct identities.
+    const auto replacement = dir / "replacement.tmp";
+    Touch(replacement, "-- edited");
+    fs::last_write_time(replacement, original);
+    CHECK(fs::file_size(replacement) == fs::file_size(script));
+    CHECK(fs::last_write_time(replacement) == fs::last_write_time(script));
+    fs::remove(script);
+    fs::rename(replacement, script);
+    scan(2);
+    if (reload) ++expected;
+    CHECK(runs[script] == expected && runs[main] == 1 && runs[added] == 1);
+
     fs::remove(script);
     scan();
     Touch(script, "-- restored");

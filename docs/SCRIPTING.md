@@ -24,9 +24,10 @@ The runtimes check the scripts folder once a second. New scripts start and delet
 Create `scripts\hot_reload.off` before startup to disable restarts on save, including for scripts that
 have already finished. New files and deletions are still detected.
 
-Lua and JavaScript use the entry file's modification time. If a scan sees the file disappear, restoring
-it starts a new instance even with the same timestamp. A replacement waits for the previous instance
-to finish. Changes between scans that preserve the timestamp can go undetected.
+Lua and JavaScript check the entry file's modification time, size and file ID (when available).
+This catches a replacement with the same timestamp and size if the file ID changes. Edits between
+checks can still go unnoticed if all available values stay the same. If a check sees the file
+disappear, restoring it starts a new instance. A replacement waits for the previous instance to finish.
 
 `SHVI_SCRIPTS` overrides the folder. Lua and JS also find modules in the script's own folder
 (`require "util"`, `import "./util.mjs"`).

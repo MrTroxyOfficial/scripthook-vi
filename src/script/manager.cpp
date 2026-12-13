@@ -2,6 +2,7 @@
 #include "guard.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -16,6 +17,7 @@
 #  include <windows.h>
 #else
 #  include <dlfcn.h>
+#  include <sys/stat.h>
 #endif
 
 namespace shvi::script {
@@ -154,6 +156,39 @@ void Manager::Supervise() {
     }
 }
 
+std::optional<Manager::FileStamp> Manager::ReadStamp(const fs::path& path) {
+    FileStamp stamp{};
+#if defined(_WIN32)
+    // Query the same file even if an editor replaces the path during the scan.
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_ID_INFO id{};
+    const bool ok = GetFileInformationByHandle(file, &info) != FALSE;
+    const bool hasId = GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) != FALSE;
+    CloseHandle(file);
+    if (!ok || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return std::nullopt;
+
+    auto combine = [](DWORD high, DWORD low) { return (std::uint64_t{high} << 32) | low; };
+    stamp.modified = combine(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime);
+    stamp.size = combine(info.nFileSizeHigh, info.nFileSizeLow);
+    if (hasId) stamp.id = FileId{id.VolumeSerialNumber, std::bit_cast<decltype(FileId::index)>(id.FileId)};
+#else
+    struct stat info{};
+    if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return std::nullopt;
+#  if defined(__APPLE__)
+    const auto time = info.st_mtimespec;
+#  else
+    const auto time = info.st_mtim;
+#  endif
+    stamp.modified = static_cast<std::uint64_t>(time.tv_sec) * 1'000'000'000 + time.tv_nsec;
+    stamp.size = static_cast<std::uint64_t>(info.st_size);
+    stamp.id = FileId{static_cast<std::uint64_t>(info.st_dev), {info.st_ino, 0}};
+#endif
+    return stamp;
+}
+
 void Manager::Refresh(const std::vector<fs::path>& found) {
     for (auto& [path, inst] : instances_) {
         if (!std::binary_search(found.begin(), found.end(), path)) inst.stop = true;
@@ -165,11 +200,15 @@ void Manager::Refresh(const std::vector<fs::path>& found) {
     for (const auto& path : found) {
         auto current = instances_.find(path);
         if (current != instances_.end() && (!reload_ || current->second.stop)) continue;
-        std::error_code ec;
-        const auto stamp = fs::last_write_time(path, ec);
-        if (ec) continue;
+        const auto stamp = ReadStamp(path);
+        if (!stamp) continue;
         if (current != instances_.end()) {
-            if (stamp == current->second.stamp) continue;
+            auto& previous = current->second.stamp;
+            if (!stamp->ChangedSince(previous)) {
+                // Keep the last known identity across intermittent query failures.
+                if (!previous.id) previous.id = stamp->id;
+                continue;
+            }
             if (!current->second.done) {
                 current->second.stop = true;
                 continue;
@@ -179,7 +218,7 @@ void Manager::Refresh(const std::vector<fs::path>& found) {
         }
 
         auto& inst = current->second;
-        inst.stamp = stamp;
+        inst.stamp = *stamp;
         inst.owner = this;
         inst.done = false;
         if (env_.api->script_register(module_, &Manager::InstanceMain, &*current) != SHVI_OK)
