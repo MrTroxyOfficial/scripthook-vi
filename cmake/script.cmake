@@ -111,7 +111,7 @@ endif()
 # ---------------------------------------------------------------- unit tests of the script core
 add_executable(shvi_script_tests tests/script_tests.cpp)
 _shvi_target_defaults(shvi_script_tests)
-target_link_libraries(shvi_script_tests PRIVATE shvi_script)
+target_link_libraries(shvi_script_tests PRIVATE shvi_script shvi_engine)
 add_test(NAME script_core COMMAND shvi_script_tests)
 
 # ---------------------------------------------------------------- install (Windows layouts of the root CMakeLists)

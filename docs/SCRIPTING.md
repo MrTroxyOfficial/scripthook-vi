@@ -20,9 +20,16 @@ Copy the plugins you want into `<shvi>\plugins` and the scripts into `<shvi>\scr
 <shvi>\scripts\                    your scripts
 ```
 
-A script is started when it appears, restarted when you save it and stopped when you delete it (every second).
-`scripts\hot_reload.off` turns that off. `SHVI_SCRIPTS` overrides the folder. Lua and JS also find modules in
-the script's own folder (`require "util"`, `import "./util.mjs"`).
+The runtimes check the scripts folder once a second. New scripts start and deleted scripts stop.
+Create `scripts\hot_reload.off` before startup to disable restarts on save, including for scripts that
+have already finished. New files and deletions are still detected.
+
+Lua and JavaScript use the entry file's modification time. If a scan sees the file disappear, restoring
+it starts a new instance even with the same timestamp. A replacement waits for the previous instance
+to finish. Changes between scans that preserve the timestamp can go undetected.
+
+`SHVI_SCRIPTS` overrides the folder. Lua and JS also find modules in the script's own folder
+(`require "util"`, `import "./util.mjs"`).
 
 ## The same example in three languages
 

@@ -63,18 +63,33 @@ bool Manager::HasExt(const fs::path& p) const {
 }
 
 std::vector<fs::path> Manager::Discover() const {
-    std::vector<fs::path> found;
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir_, ec)) {
-        if (e.is_regular_file(ec) && HasExt(e.path())) {
-            found.push_back(e.path());
-        } else if (e.is_directory(ec)) {
+    return Discover(ec);
+}
+
+std::vector<fs::path> Manager::Discover(std::error_code& ec) const {
+    std::vector<fs::path> found;
+    fs::directory_iterator it(dir_, ec), end;
+    if (ec) {
+        std::error_code check;
+        if (!fs::exists(dir_, check) && !check) ec.clear();
+        return {};
+    }
+    for (; it != end; it.increment(ec)) {
+        const auto status = it->status(ec);
+        if (ec && status.type() != fs::file_type::not_found) return {};
+        if (fs::is_regular_file(status) && HasExt(it->path())) {
+            found.push_back(it->path());
+        } else if (fs::is_directory(status)) {
             for (const std::string& x : cfg_.extensions) {
-                fs::path main = e.path() / ("main" + x);
-                if (fs::is_regular_file(main, ec)) { found.push_back(main); break; }
+                fs::path main = it->path() / ("main" + x);
+                const auto entry = fs::status(main, ec);
+                if (ec && entry.type() != fs::file_type::not_found) return {};
+                if (fs::is_regular_file(entry)) { found.push_back(main); break; }
             }
         }
     }
+    if (ec) return {};
     std::sort(found.begin(), found.end());
     return found;
 }
@@ -88,29 +103,25 @@ int Manager::Start(void* module) {
 
 void Manager::Shutdown() {
     shutdown_ = true;
-    for (auto& i : instances_) i->stop = true;
-}
-
-bool Manager::Newer(const Instance& i, fs::file_time_type* stamp) const {
-    std::error_code ec;
-    auto t = fs::last_write_time(i.path, ec);
-    if (ec) return false;
-    *stamp = t;
-    return t != i.stamp;
+    for (auto& [path, inst] : instances_) inst.stop = true;
 }
 
 void Manager::SupervisorMain(void* self) { static_cast<Manager*>(self)->Supervise(); }
 
 void Manager::InstanceMain(void* p) {
-    Instance* inst = static_cast<Instance*>(p);
-    Manager* m = inst->owner;
-    std::string name = inst->path.parent_path().filename() == m->dir_.filename() ? inst->path.filename().string()
-                                                                                  : (inst->path.parent_path().filename() / inst->path.filename()).string();
+    auto& [path, inst] = *static_cast<Instances::value_type*>(p);
+    if (inst.stop) {
+        inst.done = true;
+        return;
+    }
+    Manager* m = inst.owner;
+    const std::string name = path.lexically_relative(m->dir_).string();
     struct Job {
         Manager* m;
-        Instance* inst;
-        const std::string* name;
-    } job{m, inst, &name};
+        const fs::path& path;
+        const std::atomic<bool>& stop;
+        const std::string& name;
+    } job{m, path, inst.stop, name};
     ScriptScope scope(m->env_.runtime.c_str(), name);
     Fault fault;
     // A hardware fault in the script's interpreter or in a native it called ends this script, not the game.
@@ -119,61 +130,60 @@ void Manager::InstanceMain(void* p) {
             Job& j = *static_cast<Job*>(p);
             try {
                 std::unique_ptr<ScriptEngine> engine = j.m->cfg_.make(j.m->env_, j.m->dir_);
-                j.m->env_.Log("start " + *j.name);
-                engine->Run(j.inst->path, j.inst->stop);
-                j.m->env_.Log("end " + *j.name);
+                j.m->env_.Log("start " + j.name);
+                engine->Run(j.path, j.stop);
+                j.m->env_.Log("end " + j.name);
             } catch (const std::exception& e) {
-                j.m->env_.Log(*j.name + ": " + e.what());
+                j.m->env_.Log(j.name + ": " + e.what());
             } catch (...) {
-                j.m->env_.Log(*j.name + ": unknown error");
+                j.m->env_.Log(j.name + ": unknown error");
             }
         },
         &job, &fault);
     if (!ok) m->env_.Log(name + ": script stopped after a " + Describe(fault) + "; the game and the other scripts go on");
-    inst->done = true;
+    inst.done = true;
 }
 
 void Manager::Supervise() {
     env_.Log("scripts in " + dir_.string() + (reload_ ? " (reload on save)" : ""));
-    for (;;) {
-        if (shutdown_) return;
-        std::vector<fs::path> found = Discover();
-        // Stop what changed or vanished.
-        for (auto& inst : instances_) {
-            if (inst->stop || inst->done) continue;
-            fs::file_time_type t;
-            const bool gone = std::find(found.begin(), found.end(), inst->path) == found.end();
-            if (gone || (reload_ && Newer(*inst, &t))) inst->stop = true;
-        }
-        // Start what is new, or changed and finished stopping.
-        for (const fs::path& p : found) {
-            bool running = false;
-            for (auto& inst : instances_)
-                if (inst->path == p && !inst->done) running = true;
-            if (running) continue;
-            Instance* last = nullptr;
-            for (auto& inst : instances_)
-                if (inst->path == p) last = inst.get();
-            fs::file_time_type t{};
-            std::error_code ec;
-            t = fs::last_write_time(p, ec);
-            if (last && last->stamp == t) continue;  // running, or ended by itself: nothing to do until the file changes
-            auto inst = std::make_unique<Instance>();
-            inst->path = p;
-            inst->stamp = t;
-            inst->owner = this;
-            Instance* raw = inst.get();
-            instances_.push_back(std::move(inst));
-            env_.api->script_register(module_, &Manager::InstanceMain, raw);
-        }
-        // Drop finished instances we no longer need to remember (keep the newest per path).
-        instances_.erase(std::remove_if(instances_.begin(), instances_.end(), [&](const std::unique_ptr<Instance>& a) {
-            if (!a->done) return false;
-            for (auto& b : instances_)
-                if (b.get() != a.get() && b->path == a->path && b->stamp > a->stamp) return true;
-            return false;
-        }), instances_.end());
+    while (!shutdown_) {
+        std::error_code ec;
+        const auto found = Discover(ec);
+        if (!ec) Refresh(found);
         env_.api->script_wait(1000);
+    }
+}
+
+void Manager::Refresh(const std::vector<fs::path>& found) {
+    for (auto& [path, inst] : instances_) {
+        if (!std::binary_search(found.begin(), found.end(), path)) inst.stop = true;
+    }
+    // A fiber retains its map entry until it returns. Forget stopped entries even
+    // if the file reappeared with its original timestamp while the fiber was asleep.
+    std::erase_if(instances_, [](const auto& entry) { return entry.second.stop && entry.second.done; });
+
+    for (const auto& path : found) {
+        auto current = instances_.find(path);
+        if (current != instances_.end() && (!reload_ || current->second.stop)) continue;
+        std::error_code ec;
+        const auto stamp = fs::last_write_time(path, ec);
+        if (ec) continue;
+        if (current != instances_.end()) {
+            if (stamp == current->second.stamp) continue;
+            if (!current->second.done) {
+                current->second.stop = true;
+                continue;
+            }
+        } else {
+            current = instances_.try_emplace(path).first;
+        }
+
+        auto& inst = current->second;
+        inst.stamp = stamp;
+        inst.owner = this;
+        inst.done = false;
+        if (env_.api->script_register(module_, &Manager::InstanceMain, &*current) != SHVI_OK)
+            instances_.erase(current);
     }
 }
 

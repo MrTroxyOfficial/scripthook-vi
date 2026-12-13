@@ -12,8 +12,10 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace shvi::script {
@@ -45,22 +47,23 @@ public:
 
 private:
     struct Instance {
-        std::filesystem::path path;
         std::filesystem::file_time_type stamp{};
         std::atomic<bool> stop{false}, done{false};
         Manager* owner = nullptr;
     };
+    using Instances = std::map<std::filesystem::path, Instance>;
     static void SupervisorMain(void* self);
     static void InstanceMain(void* inst);
     void Supervise();
+    void Refresh(const std::vector<std::filesystem::path>& found);
+    std::vector<std::filesystem::path> Discover(std::error_code& ec) const;
     bool HasExt(const std::filesystem::path& p) const;
-    bool Newer(const Instance& i, std::filesystem::file_time_type* stamp) const;
 
     Env& env_;
     ManagerConfig cfg_;
     std::filesystem::path dir_;
     void* module_ = nullptr;
-    std::vector<std::unique_ptr<Instance>> instances_;
+    Instances instances_;
     std::atomic<bool> shutdown_{false};
     bool reload_ = true;
 };

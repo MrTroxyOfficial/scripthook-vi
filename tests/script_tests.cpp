@@ -1,6 +1,7 @@
 // Unit tests of the script core (src/script): name hashes, native name lookup, argument and result marshalling,
-// the entity handle table and the GTA V-shaped helpers. No game, no Lua/JS/.NET: a recording host API.
+// the entity handle table and the GTA V-shaped helpers. The script manager runs on the simulator's scheduler.
 #include "../runtimes/dotnet/host/net_request.h"
+#include "engine/host.h"
 #include "script/env.h"
 #include "script/guard.h"
 #include "script/hash.h"
@@ -427,64 +428,136 @@ std::vector<std::pair<shvi_script_fn, void*>> g_registered;
 int RegisterScript(void*, shvi_script_fn fn, void* user) { g_registered.emplace_back(fn, user); return SHVI_OK; }
 void CountedWait(std::uint32_t) { if (--g_waitsLeft < 0) throw StopSupervisor{}; }
 int g_runs = 0;
-class DummyEngine final : public ScriptEngine {
+using RunCounts = std::map<std::filesystem::path, int>;
+
+class RecordingEngine final : public ScriptEngine {
 public:
-    void Run(const std::filesystem::path&, const std::atomic<bool>&) override { ++g_runs; }
+    explicit RecordingEngine(RunCounts& runs) : runs_(runs) {}
+    void Run(const std::filesystem::path& path, const std::atomic<bool>& stop) override {
+        ++runs_[path];
+        if (path.filename() == "active.lua")
+            while (!stop) shvi::engine::Scheduler::Wait(3000);
+    }
+
+private:
+    RunCounts& runs_;
 };
 void Touch(const std::filesystem::path& p, const char* text) { std::ofstream(p) << text; }
 }  // namespace
 
-static void TestManager() {
+static void TestManager(bool reload) {
     namespace fs = std::filesystem;
-    fs::path dir = fs::temp_directory_path() / "shvi_script_test";
-    fs::remove_all(dir);
+    const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = fs::temp_directory_path() / ("shvi_script_test_" + std::to_string(id));
+    if (!fs::create_directory(root)) throw std::runtime_error("Could not create script test directory");
+    const auto dir = root / "scripts";
     fs::create_directories(dir / "pack");
     fs::create_directories(dir / "lib");  // a library folder without main.<ext>: not a script
-    Touch(dir / "a.lua", "-- a");
+    const auto script = dir / "a.lua";
+    const auto main = dir / "pack" / "main.lua";
+    const auto active = dir / "active.lua";
+    if (!reload) Touch(dir / "hot_reload.off", "");
+    Touch(script, "-- a");
     Touch(dir / "b.txt", "not a script");
-    Touch(dir / "pack" / "main.lua", "-- pack");
+    Touch(main, "-- pack");
     Touch(dir / "pack" / "util.lua", "-- library of pack");
 #if defined(_WIN32)
     _putenv_s("SHVI_SCRIPTS", dir.string().c_str());
 #else
     setenv("SHVI_SCRIPTS", dir.string().c_str(), 1);
 #endif
-    shvi_api api = MakeApi();
-    api.script_register = RegisterScript;
-    api.script_wait = CountedWait;
+    std::uint64_t now = 0;
+    shvi::engine::HostConfig hostConfig;
+    hostConfig.clock = [&] { return now; };
+    hostConfig.log = Log;
+    shvi::engine::Host host(hostConfig);
+    shvi_api api = *host.Api();
     Env env(&api, "test");
+    RunCounts runs;
     ManagerConfig cfg;
     cfg.extensions = {".lua"};
-    cfg.make = [](Env&, const fs::path&) -> std::unique_ptr<ScriptEngine> { return std::make_unique<DummyEngine>(); };
+    cfg.make = [&](Env&, const fs::path&) { return std::make_unique<RecordingEngine>(runs); };
     Manager m(env, std::move(cfg));
     CHECK(m.ScriptsDir() == dir);
     CHECK(m.Discover().size() == 2);  // a.lua and pack/main.lua
 
-    g_registered.clear();
-    g_runs = 0;
-    CHECK(m.Start(&dir) == SHVI_OK && g_registered.size() == 1);  // the supervisor
-    auto supervise = [&](int waits) {
-        g_waitsLeft = waits;
-        try { g_registered[0].first(g_registered[0].second); } catch (const StopSupervisor&) {}
+    CHECK(m.Start(&m) == SHVI_OK);
+    auto scan = [&](int passes = 1) {
+        for (int i = 0; i < passes; ++i) {
+            host.Frame();
+            host.Frame();  // Run the scripts registered by this scan.
+            now += 1000;
+            CHECK(host.Scripts().Crashed() == 0);
+        }
     };
-    supervise(1);  // one pass: starts both scripts
-    CHECK(g_registered.size() == 3);
-    for (std::size_t i = 1; i < g_registered.size(); ++i) g_registered[i].first(g_registered[i].second);
-    CHECK(g_runs == 2);
-    supervise(1);  // nothing changed: nothing new
-    CHECK(g_registered.size() == 3);
-    // Saving a script restarts it.
-    fs::last_write_time(dir / "a.lua", fs::last_write_time(dir / "a.lua") + std::chrono::seconds(5));
-    supervise(1);
-    CHECK(g_registered.size() == 4);
-    g_registered.back().first(g_registered.back().second);
-    CHECK(g_runs == 3);
-    // A new file appears.
-    Touch(dir / "c.lua", "-- c");
-    supervise(1);
-    CHECK(g_registered.size() == 5);
+    scan();
+    CHECK(runs.size() == 2 && runs[script] == 1 && runs[main] == 1);
+    const auto added = dir / "c.lua";
+    Touch(added, "-- c");
+    api.script_register = [](void*, shvi_script_fn, void*) { return SHVI_E_NOT_READY; };
+    scan();
+    CHECK(runs.count(added) == 0);
+    api.script_register = host.Api()->script_register;
+    scan();
+    CHECK(runs[added] == 1);
+
+    // A failed directory scan must not look like every script was deleted.
+    fs::rename(dir, root / "saved");
+    Touch(dir, "unavailable");
+    scan();
+    fs::remove(dir);
+    fs::rename(root / "saved", dir);
+    scan();
+    CHECK(runs[script] == 1 && runs[main] == 1 && runs[added] == 1);
+
+    // Save and restore the first of three finished scripts, including a backwards timestamp.
+    const auto original = fs::last_write_time(script);
+    int expected = 1;
+    for (auto stamp : {original + std::chrono::seconds(5), original}) {
+        fs::last_write_time(script, stamp);
+        scan(2);
+        if (reload) ++expected;
+        CHECK(runs[script] == expected && runs[main] == 1 && runs[added] == 1);
+    }
+
+    fs::remove(script);
+    scan();
+    Touch(script, "-- restored");
+    fs::last_write_time(script, original);
+    Touch(active, "-- active");
+    scan();
+    CHECK(runs[script] == expected + 1 && runs[active] == 1);
+
+    // Two changes in one scan, then another save while the old fiber is still asleep.
+    const auto activeStamp = fs::last_write_time(active);
+    fs::last_write_time(main, fs::last_write_time(main) + std::chrono::seconds(5));
+    fs::last_write_time(active, activeStamp + std::chrono::seconds(5));
+    scan();
+    CHECK(runs[main] == (reload ? 2 : 1) && runs[active] == 1);
+    fs::last_write_time(active, activeStamp);
+    scan();
+    CHECK(runs[active] == 1);
+    scan(3);
+    const int starts = reload ? 2 : 1;
+    CHECK(runs[active] == starts);
+
+    fs::remove(active);
+    scan();
+    Touch(active, "-- recreated");
+    fs::last_write_time(active, activeStamp);
+    scan(4);
+    CHECK(runs[active] == starts + 1);
+    CHECK(host.Scripts().Live() == 2);  // supervisor and a single active script
+
+    const auto pending = dir / "pending.lua";
+    Touch(pending, "-- pending");
+    host.Frame();
     m.Shutdown();
-    fs::remove_all(dir);
+    now += 3000;
+    host.Frame();
+    CHECK(runs.count(pending) == 0);
+    CHECK(host.Scripts().Live() == 0);
+    fs::remove_all(root);
 }
 
 // ---- crash handling: a fault in a script ends that script only
@@ -585,7 +658,8 @@ int main() {
     TestGameCode();
     TestSpawnNeedsKnownBuild();
     TestSpawnPrefersPedCreate();
-    TestManager();
+    TestManager(true);
+    TestManager(false);
     TestCrashHandling();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
